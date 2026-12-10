@@ -21,7 +21,8 @@ Output lines (115200 baud):
   F <ms> <frame hex> <state> <copies> <rssi>
                                    one line per distinct valid frame in a burst: board time (millis)
                                    at the burst's sync, frame, ON (command 0x80), OFF (0x00) or ?,
-                                   copies received, burst peak RSSI (dBm)
+                                   copies received, RSSI (dBm): median of up to 3 reads (of 2 the weaker), one
+                                   in each later frame's sync; 0 if none was taken
   H <ms> <syncs> <frames> <bad>    heartbeat every 60 s: board time (millis), counters since start
   # ...                            banner, settings and command replies
   E ..., R ...                     decoder detail and raw chips in verbose mode
@@ -49,7 +50,7 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
 #include <EEPROM.h>
 #include <avr/wdt.h>
 
-#define VERSION        "v2026121001"
+#define VERSION        "v2026121002"
 #define FREQ_HZ        868291000UL  // nominal carrier
 #define BITRATE        5000         // 200 us chips
 #define CHIP_SYNC_H    8            // a high run at least this long is a sync
@@ -58,6 +59,7 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
 #define CHIP_MAX       4000         // hard limit for one burst (800 ms)
 #define CHIP_NOFRAME   300          // give up when no frame has started for this long (a frame is ~263 chips)
 #define HEARTBEAT_MS   60000UL
+#define RSSI_SAMPLES   3            // RSSI reads per burst, one in each later frame's sync
 #define MAX_DISTINCT   4            // distinct valid frames kept per burst
 #define LED            9            // Moteinos have the LED on D9; -1 for none
 #define LED_OFF_MS     80           // flash for an OFF frame
@@ -98,6 +100,8 @@ byte frame[5];
 uint16_t chips;         // chips read in this burst
 uint16_t lastStart;     // chip count at the last frame start or end
 int8_t burstRssi;
+int8_t rssiSample[RSSI_SAMPLES];
+byte nRssi;
 uint32_t burstMs;       // millis() at the burst's sync
 
 byte distinct[MAX_DISTINCT][5];
@@ -187,7 +191,7 @@ void startRx() {
   radio.rx();
   radio.writeReg(REG_IRQFLAGS2, RF_IRQFLAGS2_FIFOOVERRUN); // clears the FIFO
   chips = 0;
-  burstRssi = 0;
+  nRssi = 0;
   ndistinct = 0;
 }
 
@@ -195,7 +199,6 @@ void pollRadio() {
   if (chips == 0) {
     if (!(radio.readReg(REG_IRQFLAGS1) & RF_IRQFLAGS1_SYNCADDRESSMATCH)) return;
     // sync found: we are 6 chips into the low part of a frame sync
-    burstRssi = -127;
     burstMs = millis();
     nSyncs++;
     level = 0;
@@ -206,9 +209,6 @@ void pollRadio() {
     lastStart = 0;
     if (verbose >= 2) Serial.print(F("R "));
   }
-  // RSSI: the peak over the burst (at the sync match the carrier is off)
-  int8_t r = radio.readRSSI();
-  if (r < 0 && r > burstRssi) burstRssi = r; // reads 0 until the first measurement after a restart
   while (radio.readReg(REG_IRQFLAGS2) & RF_IRQFLAGS2_FIFONOTEMPTY) {
     byte b = radio.readReg(REG_FIFO);
     if (verbose >= 2) {
@@ -220,6 +220,14 @@ void pollRadio() {
         endBurst();
         return;
       }
+    }
+    // RSSI: read once inside a sync's 2 ms carrier (a high run of 5..10 chips can only be a sync;
+    // bits are at most 4 chips high), if the FIFO is up to date so the carrier is still on.
+    // The detected first sync is not seen here (it is matched in its low part), so frames 2..4.
+    if (level == 1 && run >= 5 && run <= 10 && nRssi < RSSI_SAMPLES
+        && !(radio.readReg(REG_IRQFLAGS2) & RF_IRQFLAGS2_FIFONOTEMPTY)) {
+      int8_t r = radio.readRSSI();
+      if (r < 0) rssiSample[nRssi++] = r;
     }
   }
 }
@@ -315,8 +323,18 @@ void badFrame(const __FlashStringHelper *why, uint16_t a, uint16_t b) {
   Serial.println(b);
 }
 
+// Median of the burst's RSSI reads; of two the weaker (a bad read is too strong); 0 if none
+int8_t medianRssi() {
+  int8_t *a = rssiSample;
+  if (nRssi == 0) return 0;
+  if (nRssi == 1) return a[0];
+  if (nRssi == 2) return min(a[0], a[1]);
+  return max(min(a[0], a[1]), min(max(a[0], a[1]), a[2]));
+}
+
 void endBurst() {
   if (verbose >= 2) Serial.println();
+  burstRssi = medianRssi();
   if (inFrame) badFrame(F("end"), nbits, 0);
   for (byte i = 0; i < ndistinct; i++) {
     uint16_t id = (uint16_t)distinct[i][0] << 8 | distinct[i][1];

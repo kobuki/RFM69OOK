@@ -54,7 +54,7 @@ Commands end with CR or LF. They take effect at once; `e` saves them to EEPROM.
 ## Output
 
 ```
-F 5123456 1234808026 ON 4 -42      frame: board ms, frame hex, ON/OFF/?, copies, peak RSSI (dBm)
+F 5123456 1234808026 ON 4 -42      frame: board ms, frame hex, ON/OFF/?, copies, RSSI (dBm, 0 = not measured)
 F 5843210 12348000A6 OFF 3 -45
 H 3600012 310 12 47                heartbeat every 60 s: board ms, syncs, frames, bad bursts
 # OK i1234 l1 s1 x200 f0 o6 v0 (868291000 Hz)   settings and command replies
