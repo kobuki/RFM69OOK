@@ -21,21 +21,29 @@ Output lines (115200 baud):
   F <frame hex> <copies> <rssi>    one line per distinct valid frame in a burst
   H <uptime s> <syncs> <frames> <bad>   heartbeat every 60 s (counters since start)
   # ...                            banner, settings and command replies
-  E ..., R ...                     decoder detail and raw chips in debug mode
+  E ..., R ...                     decoder detail and raw chips in verbose mode
 
 LED (D9 on Moteinos): a short flash for an OFF frame (command 0x00), a long one for any
-other command (ON), once per burst; LED_ID limits it to one thermostat.
+other command (ON), once per burst.
 
-Commands (end with CR or LF):
+Commands (end with CR or LF; settings take effect at once, e saves them to EEPROM):
+  i<hex>  own thermostat ID, 4 hex digits (e.g. i6C83); 0 = none
+  l<0|1>  LED flashes for 0 all IDs, 1 the own ID only
+  s<0|1>  F lines for 0 all IDs, 1 the own ID only
   f<Hz>   frequency correction in Hz, added to the nominal frequency (e.g. f-7500)
   o<dB>   OOK fixed threshold floor (REG_OOKFIX)
-  d<n>    debug level: 0 off, 1 decoder detail, 2 also raw chips in hex
+  v<n>    verbose: 0 off, 1 decoder detail, 2 also raw chips in hex (not saved)
+  e       save settings to EEPROM
+  d       load the defaults (not saved)
+  r       reset
   ?       show settings
 */
 
 #include <RFM69OOK.h>
 #include <SPI.h>
 #include <RFM69OOKregisters.h>
+#include <EEPROM.h>
+#include <avr/wdt.h>
 
 #define VERSION        "v2026121001"
 #define FREQ_HZ        868291000UL  // nominal carrier
@@ -47,10 +55,10 @@ Commands (end with CR or LF):
 #define HEARTBEAT_MS   60000UL
 #define MAX_DISTINCT   4            // distinct valid frames kept per burst
 #define LED            9            // Moteinos have the LED on D9; -1 for none
-#define LED_ID         0x0000       // flash only for this thermostat ID; 0 = any
 #define LED_OFF_MS     80           // flash for an OFF frame
 #define LED_ON_MS      800          // flash for any other command (ON)
 #define CMD_OFF        0x00
+#define CFG_MAGIC      0x5452       // change when Config changes
 
 // Access to the protected setMode() of the library
 class PacketRadio : public RFM69OOK {
@@ -61,9 +69,16 @@ class PacketRadio : public RFM69OOK {
 
 PacketRadio radio;
 
-long freqCorr = 0;
-byte ookFix = 6;
-byte debug = 0;
+struct Config {
+  uint16_t magic;
+  uint16_t ownId;       // own thermostat ID, 0 = none
+  byte ledOwn;          // LED for 0 all IDs, 1 own ID only
+  byte logOwn;          // F lines for 0 all IDs, 1 own ID only
+  long freqCorr;        // Hz
+  byte ookFix;          // dB
+} cfg;
+
+byte verbose = 0;
 
 // burst decoder state
 byte level;             // level of the current run
@@ -90,12 +105,17 @@ char cmd[16];
 byte cmdLen = 0;
 
 void setup() {
+  MCUSR = 0;
+  wdt_disable();        // after an r reset
   Serial.begin(115200);
   if (LED >= 0) pinMode(LED, OUTPUT);
+  EEPROM.get(0, cfg);
+  bool loaded = cfg.magic == CFG_MAGIC;
+  if (!loaded) setDefaults();
   radio.initialize();
   configure();
   Serial.print(F("# ThermostatReceiver " VERSION));
-  Serial.println();
+  Serial.println(loaded ? F(" settings from EEPROM") : F(" default settings"));
   showSettings();
   startRx();
 }
@@ -120,13 +140,22 @@ void loop() {
   }
 }
 
+void setDefaults() {
+  cfg.magic = CFG_MAGIC;
+  cfg.ownId = 0;
+  cfg.ledOwn = 0;
+  cfg.logOwn = 0;
+  cfg.freqCorr = 0;
+  cfg.ookFix = 6;
+}
+
 void configure() {
   radio.standby();
   radio.writeReg(REG_DATAMODUL, RF_DATAMODUL_DATAMODE_PACKET | RF_DATAMODUL_MODULATIONTYPE_OOK | RF_DATAMODUL_MODULATIONSHAPING_00);
   radio.setBitrate(BITRATE);
   radio.writeReg(REG_RXBW, RF_RXBW_DCCFREQ_010 | RF_RXBW_MANT_16 | RF_RXBW_EXP_2); // 62.5 kHz in OOK
   radio.writeReg(REG_OOKPEAK, RF_OOKPEAK_THRESHTYPE_PEAK | RF_OOKPEAK_PEAKTHRESHSTEP_000 | RF_OOKPEAK_PEAKTHRESHDEC_000);
-  radio.writeReg(REG_OOKFIX, ookFix);
+  radio.writeReg(REG_OOKFIX, cfg.ookFix);
   radio.writeReg(REG_RSSITHRESH, 220); // -110 dBm, does not gate reception
   // sync: last 8 of the 10 high chips, 2 high + 6 low chips; one chip error allowed
   // (a sync word byte must not be 0x00, so it can't be all low chips)
@@ -137,7 +166,7 @@ void configure() {
   radio.writeReg(REG_PACKETCONFIG1, RF_PACKET1_FORMAT_FIXED | RF_PACKET1_DCFREE_OFF | RF_PACKET1_CRC_OFF | RF_PACKET1_ADRSFILTERING_OFF);
   radio.writeReg(REG_PAYLOADLENGTH, 0);
   radio.writeReg(REG_PACKETCONFIG2, RF_PACKET2_AUTORXRESTART_OFF);
-  radio.setFrequency(FREQ_HZ + freqCorr);
+  radio.setFrequency(FREQ_HZ + cfg.freqCorr);
 }
 
 // Clear the FIFO and start looking for the next sync
@@ -162,11 +191,11 @@ void pollRadio() {
     lastH = 10;
     inFrame = false;
     chips = 6;
-    if (debug >= 2) Serial.print(F("R "));
+    if (verbose >= 2) Serial.print(F("R "));
   }
   while (radio.readReg(REG_IRQFLAGS2) & RF_IRQFLAGS2_FIFONOTEMPTY) {
     byte b = radio.readReg(REG_FIFO);
-    if (debug >= 2) {
+    if (verbose >= 2) {
       if (b < 0x10) Serial.print('0');
       Serial.print(b, HEX);
     }
@@ -255,8 +284,8 @@ void addBit(byte v) {
 void badFrame(const __FlashStringHelper *why, uint16_t a, uint16_t b) {
   inFrame = false;
   nBad++;
-  if (debug < 1) return;
-  if (debug >= 2) Serial.println();
+  if (verbose < 1) return;
+  if (verbose >= 2) Serial.println();
   Serial.print(F("E "));
   Serial.print(why);
   Serial.print(F(" bit "));
@@ -268,9 +297,17 @@ void badFrame(const __FlashStringHelper *why, uint16_t a, uint16_t b) {
 }
 
 void endBurst() {
-  if (debug >= 2) Serial.println();
+  if (verbose >= 2) Serial.println();
   if (inFrame) badFrame(F("end"), nbits, 0);
   for (byte i = 0; i < ndistinct; i++) {
+    uint16_t id = (uint16_t)distinct[i][0] << 8 | distinct[i][1];
+    bool own = cfg.ownId != 0 && id == cfg.ownId;
+    if (LED >= 0 && (!cfg.ledOwn || own)) {
+      digitalWrite(LED, HIGH);
+      ledStart = millis();
+      ledMs = distinct[i][3] == CMD_OFF ? LED_OFF_MS : LED_ON_MS;
+    }
+    if (cfg.logOwn && !own) continue;
     Serial.print(F("F "));
     for (byte k = 0; k < 5; k++) {
       if (distinct[i][k] < 0x10) Serial.print('0');
@@ -280,14 +317,8 @@ void endBurst() {
     Serial.print(copies[i]);
     Serial.print(' ');
     Serial.println(burstRssi);
-    uint16_t id = (uint16_t)distinct[i][0] << 8 | distinct[i][1];
-    if (LED >= 0 && (LED_ID == 0 || id == LED_ID)) {
-      digitalWrite(LED, HIGH);
-      ledStart = millis();
-      ledMs = distinct[i][3] == CMD_OFF ? LED_OFF_MS : LED_ON_MS;
-    }
   }
-  if (ndistinct == 0 && debug >= 1) {
+  if (ndistinct == 0 && verbose >= 1) {
     Serial.print(F("E nothing "));
     Serial.print(chips);
     Serial.print(' ');
@@ -310,36 +341,82 @@ void readCommands() {
 }
 
 void runCommand() {
+  char *a = cmd + 1;
+  bool num = isdigit(a[0]) || (a[0] == '-' && isdigit(a[1]));
+  long v = atol(a);
   switch (cmd[0]) {
+    case 'i': {
+      char *end;
+      unsigned long id = strtoul(a, &end, 16);
+      if (end == a || *end || id > 0xFFFF) break;
+      cfg.ownId = id;
+      showSettings();
+      return;
+    }
+    case 'l':
+    case 's':
+      if (!num || v < 0 || v > 1) break;
+      if (cmd[0] == 'l') cfg.ledOwn = v; else cfg.logOwn = v;
+      showSettings();
+      return;
     case 'f':
-      freqCorr = atol(cmd + 1);
-      break;
+      if (!num || v < -100000 || v > 100000) break;
+      cfg.freqCorr = v;
+      restartRadio();
+      return;
     case 'o':
-      ookFix = atoi(cmd + 1);
-      break;
+      if (!num || v < 0 || v > 255) break;
+      cfg.ookFix = v;
+      restartRadio();
+      return;
+    case 'v':
+      if (!num || v < 0 || v > 2) break;
+      verbose = v;
+      showSettings();
+      return;
+    case 'e':
+      EEPROM.put(0, cfg);
+      Serial.println(F("# OK saved"));
+      return;
     case 'd':
-      debug = atoi(cmd + 1);
-      break;
+      setDefaults();
+      restartRadio();
+      return;
+    case 'r':
+      Serial.println(F("# OK resetting"));
+      Serial.flush();
+      wdt_enable(WDTO_15MS);
+      for (;;) {}
     case '?':
-      break;
-    default:
-      Serial.println(F("# ERR bad command"));
+      showSettings();
       return;
   }
-  if (cmd[0] == 'f' || cmd[0] == 'o') {
-    configure();
-    startRx();
-  }
+  Serial.println(F("# ERR bad command"));
+}
+
+void restartRadio() {
+  configure();
+  startRx();
   showSettings();
 }
 
+// # OK i6C83 l1 s0 f0 o6 v0 (868291000 Hz)
 void showSettings() {
-  Serial.print(F("# freq "));
-  Serial.print(FREQ_HZ + freqCorr);
-  Serial.print(F(" corr "));
-  Serial.print(freqCorr);
-  Serial.print(F(" ookfix "));
-  Serial.print(ookFix);
-  Serial.print(F(" debug "));
-  Serial.println(debug);
+  Serial.print(F("# OK i"));
+  char id[5];
+  sprintf(id, "%04X", cfg.ownId);
+  Serial.print(id);
+  Serial.print(F(" l"));
+  Serial.print(cfg.ledOwn);
+  Serial.print(F(" s"));
+  Serial.print(cfg.logOwn);
+  Serial.print(F(" f"));
+  Serial.print(cfg.freqCorr);
+  Serial.print(F(" o"));
+  Serial.print(cfg.ookFix);
+  Serial.print(F(" v"));
+  Serial.print(verbose);
+  Serial.print(F(" ("));
+  Serial.print(FREQ_HZ + cfg.freqCorr);
+  Serial.println(F(" Hz)"));
 }
