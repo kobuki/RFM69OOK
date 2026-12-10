@@ -30,6 +30,7 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
   i<hex>  own thermostat ID, 4 hex digits (e.g. i6C83); 0 = none
   l<0|1>  LED flashes for 0 all IDs, 1 the own ID only
   s<0|1>  F lines for 0 all IDs, 1 the own ID only
+  x<raw>  RSSI threshold, raw (200 = -100 dBm); lower signals are ignored
   f<Hz>   frequency correction in Hz, added to the nominal frequency (e.g. f-7500)
   o<dB>   OOK fixed threshold floor (REG_OOKFIX)
   v<n>    verbose: 0 off, 1 decoder detail, 2 also raw chips in hex (not saved)
@@ -59,7 +60,7 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
 #define LED_OFF_MS     80           // flash for an OFF frame
 #define LED_ON_MS      800          // flash for any other command (ON)
 #define CMD_OFF        0x00
-#define CFG_MAGIC      0x5452       // change when Config changes
+#define CFG_MAGIC      0x5453       // change when Config changes
 
 // Access to the protected setMode() of the library
 class PacketRadio : public RFM69OOK {
@@ -77,6 +78,7 @@ struct Config {
   byte logOwn;          // F lines for 0 all IDs, 1 own ID only
   long freqCorr;        // Hz
   byte ookFix;          // dB
+  byte rssiThresh;      // raw, -dBm * 2
 } cfg;
 
 byte verbose = 0;
@@ -149,6 +151,7 @@ void setDefaults() {
   cfg.logOwn = 0;
   cfg.freqCorr = 0;
   cfg.ookFix = 6;
+  cfg.rssiThresh = 200;
 }
 
 void configure() {
@@ -158,7 +161,7 @@ void configure() {
   radio.writeReg(REG_RXBW, RF_RXBW_DCCFREQ_010 | RF_RXBW_MANT_16 | RF_RXBW_EXP_2); // 62.5 kHz in OOK
   radio.writeReg(REG_OOKPEAK, RF_OOKPEAK_THRESHTYPE_PEAK | RF_OOKPEAK_PEAKTHRESHSTEP_000 | RF_OOKPEAK_PEAKTHRESHDEC_000);
   radio.writeReg(REG_OOKFIX, cfg.ookFix);
-  radio.writeReg(REG_RSSITHRESH, 220); // -110 dBm, does not gate reception
+  radio.writeReg(REG_RSSITHRESH, cfg.rssiThresh);
   // sync: last 8 of the 10 high chips, 2 high + 6 low chips; one chip error allowed
   // (a sync word byte must not be 0x00, so it can't be all low chips)
   radio.writeReg(REG_SYNCCONFIG, RF_SYNC_ON | RF_SYNC_FIFOFILL_AUTO | RF_SYNC_SIZE_2 | RF_SYNC_TOL_1);
@@ -198,7 +201,7 @@ void pollRadio() {
   }
   // RSSI: the peak over the burst (at the sync match the carrier is off)
   int8_t r = radio.readRSSI();
-  if (r > burstRssi) burstRssi = r;
+  if (r < 0 && r > burstRssi) burstRssi = r; // reads 0 until the first measurement after a restart
   while (radio.readReg(REG_IRQFLAGS2) & RF_IRQFLAGS2_FIFONOTEMPTY) {
     byte b = radio.readReg(REG_FIFO);
     if (verbose >= 2) {
@@ -373,6 +376,11 @@ void runCommand() {
       cfg.freqCorr = v;
       restartRadio();
       return;
+    case 'x':
+      if (!num || v < 100 || v > 255) break;
+      cfg.rssiThresh = v;
+      restartRadio();
+      return;
     case 'o':
       if (!num || v < 0 || v > 255) break;
       cfg.ookFix = v;
@@ -409,7 +417,7 @@ void restartRadio() {
   showSettings();
 }
 
-// # OK i6C83 l1 s0 f0 o6 v0 (868291000 Hz)
+// # OK i6C83 l1 s0 x200 f0 o6 v0 (868291000 Hz)
 void showSettings() {
   Serial.print(F("# OK i"));
   char id[5];
@@ -419,6 +427,8 @@ void showSettings() {
   Serial.print(cfg.ledOwn);
   Serial.print(F(" s"));
   Serial.print(cfg.logOwn);
+  Serial.print(F(" x"));
+  Serial.print(cfg.rssiThresh);
   Serial.print(F(" f"));
   Serial.print(cfg.freqCorr);
   Serial.print(F(" o"));
