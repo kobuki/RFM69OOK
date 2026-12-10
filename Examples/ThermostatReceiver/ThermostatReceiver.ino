@@ -18,7 +18,7 @@ FIFO and decodes every frame from the high/low run lengths. Only DIO0-free polli
 is used, no interrupt pin.
 
 Output lines (115200 baud):
-  F <frame hex> <copies> <rssi>    one line per distinct valid frame in a burst
+  F <frame hex> <copies> <rssi>    one line per distinct valid frame in a burst (rssi = burst peak, dBm)
   H <uptime s> <syncs> <frames> <bad>   heartbeat every 60 s (counters since start)
   # ...                            banner, settings and command replies
   E ..., R ...                     decoder detail and raw chips in verbose mode
@@ -52,6 +52,7 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
 #define CHIP_SYNC_L    7            // and the low run after it at least this long
 #define CHIP_IDLE      25           // a low run this long ends the burst (5 ms)
 #define CHIP_MAX       4000         // hard limit for one burst (800 ms)
+#define CHIP_NOFRAME   300          // give up when no frame has started for this long (a frame is ~263 chips)
 #define HEARTBEAT_MS   60000UL
 #define MAX_DISTINCT   4            // distinct valid frames kept per burst
 #define LED            9            // Moteinos have the LED on D9; -1 for none
@@ -88,6 +89,7 @@ bool inFrame;
 byte nbits;
 byte frame[5];
 uint16_t chips;         // chips read in this burst
+uint16_t lastStart;     // chip count at the last frame start or end
 int8_t burstRssi;
 
 byte distinct[MAX_DISTINCT][5];
@@ -184,15 +186,19 @@ void pollRadio() {
   if (chips == 0) {
     if (!(radio.readReg(REG_IRQFLAGS1) & RF_IRQFLAGS1_SYNCADDRESSMATCH)) return;
     // sync found: we are 6 chips into the low part of a frame sync
-    burstRssi = radio.readRSSI();
+    burstRssi = -127;
     nSyncs++;
     level = 0;
     run = 6;
     lastH = 10;
     inFrame = false;
     chips = 6;
+    lastStart = 0;
     if (verbose >= 2) Serial.print(F("R "));
   }
+  // RSSI: the peak over the burst (at the sync match the carrier is off)
+  int8_t r = radio.readRSSI();
+  if (r > burstRssi) burstRssi = r;
   while (radio.readReg(REG_IRQFLAGS2) & RF_IRQFLAGS2_FIFONOTEMPTY) {
     byte b = radio.readReg(REG_FIFO);
     if (verbose >= 2) {
@@ -211,6 +217,7 @@ void pollRadio() {
 // Feed one chip; returns true when the burst is over
 bool chip(byte c) {
   chips++;
+  if (!inFrame && chips - lastStart > CHIP_NOFRAME) return true; // false sync, noise or the postamble
   if (c == level) {
     if (run < 0xFFFF) run++;
     if (level == 0 && run >= CHIP_IDLE) return true;
@@ -242,6 +249,7 @@ void lowEnded(uint16_t l) {
     if (l >= CHIP_SYNC_L) {
       if (inFrame) badFrame(F("cut"), lastH, l);
       inFrame = true;
+      lastStart = chips;
       nbits = 0;
       memset(frame, 0, sizeof(frame));
     } else if (inFrame) {
@@ -263,6 +271,7 @@ void addBit(byte v) {
   if (v) frame[nbits >> 3] |= 0x80 >> (nbits & 7);
   if (++nbits < 40) return;
   inFrame = false;
+  lastStart = chips;
   byte x = frame[0] ^ frame[1] ^ frame[2] ^ frame[3];
   if (x != frame[4]) {
     badFrame(F("check"), x, frame[4]);
