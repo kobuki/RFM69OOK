@@ -21,11 +21,13 @@ Output lines (115200 baud):
   F <ms> <frame hex> <state> <copies> <rssi>
                                    one line per distinct valid frame in a burst: board time (millis)
                                    at the burst's sync, frame, ON (command 0x80), OFF (0x00) or ?,
-                                   copies received, RSSI (dBm): median of up to 3 reads (of 2 the weaker), one
-                                   in each later frame's sync; 0 if none was taken
+                                   copies received, RSSI (dBm): median of up to 5 reads taken while the
+                                   carrier is on; 0 if none was taken
   H <ms> <syncs> <frames> <bad>    heartbeat every 60 s: board time (millis), counters since start
   # ...                            banner, settings and command replies
   E ..., R ...                     decoder detail and raw chips in verbose mode
+  S <run>:<rssi> ...               verbose 3, after each burst: every RSSI read with the high run
+                                   (chips) it was taken in
 
 LED (D9 on Moteinos): once per burst, a long flash for ON, a short one for OFF and a medium
 one for any other command.
@@ -37,7 +39,7 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
   x<raw>  RSSI threshold, raw (200 = -100 dBm); lower signals are ignored
   f<Hz>   frequency correction in Hz, added to the nominal frequency (e.g. f-7500)
   o<dB>   OOK fixed threshold floor (REG_OOKFIX)
-  v<n>    verbose: 0 off, 1 decoder detail, 2 also raw chips in hex (not saved)
+  v<n>    verbose: 0 off, 1 decoder detail, 2 also raw chips in hex, 3 also RSSI reads (not saved)
   e       save settings to EEPROM
   d       load the defaults (not saved)
   r       reset
@@ -50,7 +52,7 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
 #include <EEPROM.h>
 #include <avr/wdt.h>
 
-#define VERSION        "v2026121002"
+#define VERSION        "v2026121004"
 #define FREQ_HZ        868291000UL  // nominal carrier
 #define BITRATE        5000         // 200 us chips
 #define CHIP_SYNC_H    8            // a high run at least this long is a sync
@@ -59,7 +61,8 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
 #define CHIP_MAX       4000         // hard limit for one burst (800 ms)
 #define CHIP_NOFRAME   300          // give up when no frame has started for this long (a frame is ~263 chips)
 #define HEARTBEAT_MS   60000UL
-#define RSSI_SAMPLES   3            // RSSI reads per burst, one in each later frame's sync
+#define RSSI_SAMPLES   5            // RSSI reads per burst, median reported
+#define RSSI_DIAG      24           // reads kept per burst for the S line (verbose 3)
 #define MAX_DISTINCT   4            // distinct valid frames kept per burst
 #define LED            9            // Moteinos have the LED on D9; -1 for none
 #define LED_OFF_MS     80           // flash for an OFF frame
@@ -83,7 +86,7 @@ struct Config {
   uint16_t ownId;       // own thermostat ID, 0 = none
   byte ledOwn;          // LED for 0 all IDs, 1 own ID only
   byte logOwn;          // F lines for 0 all IDs, 1 own ID only
-  long freqCorr;        // Hz
+  int32_t freqCorr;     // Hz
   byte ookFix;          // dB
   byte rssiThresh;      // raw, -dBm * 2
 } cfg;
@@ -102,6 +105,9 @@ uint16_t lastStart;     // chip count at the last frame start or end
 int8_t burstRssi;
 int8_t rssiSample[RSSI_SAMPLES];
 byte nRssi;
+byte diagRun[RSSI_DIAG];
+int8_t diagRssi[RSSI_DIAG];
+byte nDiag;
 uint32_t burstMs;       // millis() at the burst's sync
 
 byte distinct[MAX_DISTINCT][5];
@@ -192,6 +198,7 @@ void startRx() {
   radio.writeReg(REG_IRQFLAGS2, RF_IRQFLAGS2_FIFOOVERRUN); // clears the FIFO
   chips = 0;
   nRssi = 0;
+  nDiag = 0;
   ndistinct = 0;
 }
 
@@ -221,13 +228,22 @@ void pollRadio() {
         return;
       }
     }
-    // RSSI: read once inside a sync's 2 ms carrier (a high run of 5..10 chips can only be a sync;
-    // bits are at most 4 chips high), if the FIFO is up to date so the carrier is still on.
-    // The detected first sync is not seen here (it is matched in its low part), so frames 2..4.
-    if (level == 1 && run >= 5 && run <= 10 && nRssi < RSSI_SAMPLES
-        && !(radio.readReg(REG_IRQFLAGS2) & RF_IRQFLAGS2_FIFONOTEMPTY)) {
-      int8_t r = radio.readRSSI();
-      if (r < 0) rssiSample[nRssi++] = r;
+    // RSSI: read only while the carrier is surely on. The FIFO lags the air by about a chip, so the
+    // high run seen at a FIFO byte end needs 2 more chips of carrier: 3 chips into a 1 bit (4 chips
+    // high) or 5..8 into a sync (10 chips high). Reads at the end of a high run caught the carrier
+    // going off. A read weaker than the RSSI threshold is dropped. Verbose 3 also reads in high
+    // runs of 3..12 chips and lists every read in an S line.
+    if (level == 1 && run >= 3 && run <= 12) {
+      bool use = (run == 3 || (run >= 5 && run <= 8)) && nRssi < RSSI_SAMPLES;
+      bool diag = verbose >= 3 && nDiag < RSSI_DIAG;
+      if ((use || diag) && !(radio.readReg(REG_IRQFLAGS2) & RF_IRQFLAGS2_FIFONOTEMPTY)) {
+        int8_t r = radio.readRSSI();
+        if (diag) {
+          diagRun[nDiag] = run;
+          diagRssi[nDiag++] = r;
+        }
+        if (use && r < 0 && r >= -(int16_t)(cfg.rssiThresh / 2)) rssiSample[nRssi++] = r;
+      }
     }
   }
 }
@@ -323,13 +339,18 @@ void badFrame(const __FlashStringHelper *why, uint16_t a, uint16_t b) {
   Serial.println(b);
 }
 
-// Median of the burst's RSSI reads; of two the weaker (a bad read is too strong); 0 if none
+// Median of the burst's RSSI reads (of an even count the mean of the middle two); 0 if none
 int8_t medianRssi() {
   int8_t *a = rssiSample;
   if (nRssi == 0) return 0;
-  if (nRssi == 1) return a[0];
-  if (nRssi == 2) return min(a[0], a[1]);
-  return max(min(a[0], a[1]), min(max(a[0], a[1]), a[2]));
+  for (uint8_t i = 1; i < nRssi; i++)   // insertion sort, at most RSSI_SAMPLES values
+    for (uint8_t j = i; j > 0 && a[j - 1] > a[j]; j--) {
+      int8_t t = a[j];
+      a[j] = a[j - 1];
+      a[j - 1] = t;
+    }
+  uint8_t m = nRssi / 2;
+  return nRssi & 1 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
 
 void endBurst() {
@@ -357,6 +378,16 @@ void endBurst() {
     Serial.print(' ');
     Serial.println(burstRssi);
   }
+  if (verbose >= 3 && nDiag > 0) {
+    Serial.print(F("S"));
+    for (byte i = 0; i < nDiag; i++) {
+      Serial.print(' ');
+      Serial.print(diagRun[i]);
+      Serial.print(':');
+      Serial.print(diagRssi[i]);
+    }
+    Serial.println();
+  }
   if (ndistinct == 0 && verbose >= 1) {
     Serial.print(F("E nothing "));
     Serial.print(chips);
@@ -382,11 +413,11 @@ void readCommands() {
 void runCommand() {
   char *a = cmd + 1;
   bool num = isdigit(a[0]) || (a[0] == '-' && isdigit(a[1]));
-  long v = atol(a);
+  int32_t v = atol(a);
   switch (cmd[0]) {
     case 'i': {
       char *end;
-      unsigned long id = strtoul(a, &end, 16);
+      uint32_t id = strtoul(a, &end, 16);
       if (end == a || *end || id > 0xFFFF) break;
       cfg.ownId = id;
       showSettings();
@@ -414,7 +445,7 @@ void runCommand() {
       restartRadio();
       return;
     case 'v':
-      if (!num || v < 0 || v > 2) break;
+      if (!num || v < 0 || v > 3) break;
       verbose = v;
       showSettings();
       return;

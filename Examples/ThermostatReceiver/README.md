@@ -45,7 +45,7 @@ Commands end with CR or LF. They take effect at once; `e` saves them to EEPROM.
 | `x<raw>` | RSSI threshold, raw 100..255 (200 = -100 dBm) | 200 |
 | `f<Hz>` | frequency correction, ±100000 Hz | 0 |
 | `o<dB>` | OOK fixed threshold floor | 6 |
-| `v<0..2>` | verbose: decoder detail, raw chips (not saved) | 0 |
+| `v<0..3>` | verbose: decoder detail, raw chips, RSSI reads (not saved) | 0 |
 | `e` | save settings to EEPROM | |
 | `d` | load the defaults (not saved) | |
 | `r` | reset | |
@@ -60,7 +60,7 @@ H 3600012 310 12 47                heartbeat every 60 s: board ms, syncs, frames
 # OK i1234 l1 s1 x200 f0 o6 v0 (868291000 Hz)   settings and command replies
 ```
 
-`E` and `R` lines (decoder detail, raw chips) appear in verbose mode only.
+`E`, `R` and `S` lines (decoder detail, raw chips, RSSI reads) appear in verbose mode only.
 
 ## First setup
 
