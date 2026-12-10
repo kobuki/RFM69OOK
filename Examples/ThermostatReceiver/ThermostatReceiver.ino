@@ -18,13 +18,16 @@ FIFO and decodes every frame from the high/low run lengths. Only DIO0-free polli
 is used, no interrupt pin.
 
 Output lines (115200 baud):
-  F <frame hex> <copies> <rssi>    one line per distinct valid frame in a burst (rssi = burst peak, dBm)
-  H <uptime s> <syncs> <frames> <bad>   heartbeat every 60 s (counters since start)
+  F <ms> <frame hex> <state> <copies> <rssi>
+                                   one line per distinct valid frame in a burst: board time (millis)
+                                   at the burst's sync, frame, ON (command 0x80), OFF (0x00) or ?,
+                                   copies received, burst peak RSSI (dBm)
+  H <ms> <syncs> <frames> <bad>    heartbeat every 60 s: board time (millis), counters since start
   # ...                            banner, settings and command replies
   E ..., R ...                     decoder detail and raw chips in verbose mode
 
-LED (D9 on Moteinos): a short flash for an OFF frame (command 0x00), a long one for any
-other command (ON), once per burst.
+LED (D9 on Moteinos): once per burst, a long flash for ON, a short one for OFF and a medium
+one for any other command.
 
 Commands (end with CR or LF; settings take effect at once, e saves them to EEPROM):
   i<hex>  own thermostat ID, 4 hex digits (e.g. i6C83); 0 = none
@@ -58,8 +61,10 @@ Commands (end with CR or LF; settings take effect at once, e saves them to EEPRO
 #define MAX_DISTINCT   4            // distinct valid frames kept per burst
 #define LED            9            // Moteinos have the LED on D9; -1 for none
 #define LED_OFF_MS     80           // flash for an OFF frame
-#define LED_ON_MS      800          // flash for any other command (ON)
+#define LED_ON_MS      800          // flash for an ON frame
+#define LED_OTHER_MS   300          // flash for any other command
 #define CMD_OFF        0x00
+#define CMD_ON         0x80
 #define CFG_MAGIC      0x5453       // change when Config changes
 
 // Access to the protected setMode() of the library
@@ -93,6 +98,7 @@ byte frame[5];
 uint16_t chips;         // chips read in this burst
 uint16_t lastStart;     // chip count at the last frame start or end
 int8_t burstRssi;
+uint32_t burstMs;       // millis() at the burst's sync
 
 byte distinct[MAX_DISTINCT][5];
 byte copies[MAX_DISTINCT];
@@ -134,7 +140,7 @@ void loop() {
   if (millis() - lastBeat >= HEARTBEAT_MS) {
     lastBeat += HEARTBEAT_MS;
     Serial.print(F("H "));
-    Serial.print(millis() / 1000);
+    Serial.print(millis());
     Serial.print(' ');
     Serial.print(nSyncs);
     Serial.print(' ');
@@ -190,6 +196,7 @@ void pollRadio() {
     if (!(radio.readReg(REG_IRQFLAGS1) & RF_IRQFLAGS1_SYNCADDRESSMATCH)) return;
     // sync found: we are 6 chips into the low part of a frame sync
     burstRssi = -127;
+    burstMs = millis();
     nSyncs++;
     level = 0;
     run = 6;
@@ -317,15 +324,17 @@ void endBurst() {
     if (LED >= 0 && (!cfg.ledOwn || own)) {
       digitalWrite(LED, HIGH);
       ledStart = millis();
-      ledMs = distinct[i][3] == CMD_OFF ? LED_OFF_MS : LED_ON_MS;
+      ledMs = distinct[i][3] == CMD_ON ? LED_ON_MS : distinct[i][3] == CMD_OFF ? LED_OFF_MS : LED_OTHER_MS;
     }
     if (cfg.logOwn && !own) continue;
     Serial.print(F("F "));
+    Serial.print(burstMs);
+    Serial.print(' ');
     for (byte k = 0; k < 5; k++) {
       if (distinct[i][k] < 0x10) Serial.print('0');
       Serial.print(distinct[i][k], HEX);
     }
-    Serial.print(' ');
+    Serial.print(distinct[i][3] == CMD_ON ? F(" ON ") : distinct[i][3] == CMD_OFF ? F(" OFF ") : F(" ? "));
     Serial.print(copies[i]);
     Serial.print(' ');
     Serial.println(burstRssi);
