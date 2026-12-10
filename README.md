@@ -16,3 +16,10 @@ Moteino model                | RFM69 pin | Moteino pin
 ---------------------------- | --------- | -------------
 All Moteinos with Atmega328p | DIO2      | 3
 Moteino Mega                 | DIO2      | 10
+
+#### Examples
+
+- **OOKDumper**: dumps the pulse timing of received OOK signals.
+- **WeatherStationReceiver1**, **WeatherStationReceiver1Irq**: decoder for a cheap weather station temperature transmitter (polled and interrupt-driven).
+- **OOKTransmitTest**: OOK transmission test.
+- **ThermostatReceiver**: receiver for 868 MHz room thermostats sending 40-bit pulse-width frames (seen from Computherm thermostats). It uses the RFM69's packet mode: the sync word detector finds the frame sync and the sketch decodes the frames from the FIFO, so it needs no DIO2 connection. It prints each valid frame (ID, 0x80, command, XOR check byte) with its copy count and RSSI, and flashes the LED short for OFF, long for ON.

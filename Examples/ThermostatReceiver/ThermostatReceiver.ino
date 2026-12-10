@@ -1,0 +1,345 @@
+/*
+Receiver for 868 MHz OOK room thermostats sending 40-bit pulse-width frames
+(seen from Computherm thermostats), using the RFM69 in packet mode.
+
+Signal (one burst, about 390 ms, sent on every state change and repeated every 8 minutes):
+  preamble  about 44 pulses of 220 us high / 220 us low
+  4 frames, each:
+    sync    2000 us high, 2000 us low
+    40 bits 0 = 400 us high + 800 us low, 1 = 800 us high + 400 us low (1200 us per bit)
+    the last bit's low part is about 500 us longer
+  postamble short pulses
+
+Frame: ID (2 bytes), 0x80, command, check byte (XOR of the first four bytes).
+
+The radio samples the signal in 200 us chips (5000 bps). Its sync word detector finds the
+first frame's sync (10 chips high, then low); the sketch reads the rest of the burst from the
+FIFO and decodes every frame from the high/low run lengths. Only DIO0-free polling over SPI
+is used, no interrupt pin.
+
+Output lines (115200 baud):
+  F <frame hex> <copies> <rssi>    one line per distinct valid frame in a burst
+  H <uptime s> <syncs> <frames> <bad>   heartbeat every 60 s (counters since start)
+  # ...                            banner, settings and command replies
+  E ..., R ...                     decoder detail and raw chips in debug mode
+
+LED (D9 on Moteinos): a short flash for an OFF frame (command 0x00), a long one for any
+other command (ON), once per burst; LED_ID limits it to one thermostat.
+
+Commands (end with CR or LF):
+  f<Hz>   frequency correction in Hz, added to the nominal frequency (e.g. f-7500)
+  o<dB>   OOK fixed threshold floor (REG_OOKFIX)
+  d<n>    debug level: 0 off, 1 decoder detail, 2 also raw chips in hex
+  ?       show settings
+*/
+
+#include <RFM69OOK.h>
+#include <SPI.h>
+#include <RFM69OOKregisters.h>
+
+#define VERSION        "v2026121001"
+#define FREQ_HZ        868291000UL  // nominal carrier
+#define BITRATE        5000         // 200 us chips
+#define CHIP_SYNC_H    8            // a high run at least this long is a sync
+#define CHIP_SYNC_L    7            // and the low run after it at least this long
+#define CHIP_IDLE      25           // a low run this long ends the burst (5 ms)
+#define CHIP_MAX       4000         // hard limit for one burst (800 ms)
+#define HEARTBEAT_MS   60000UL
+#define MAX_DISTINCT   4            // distinct valid frames kept per burst
+#define LED            9            // Moteinos have the LED on D9; -1 for none
+#define LED_ID         0x0000       // flash only for this thermostat ID; 0 = any
+#define LED_OFF_MS     80           // flash for an OFF frame
+#define LED_ON_MS      800          // flash for any other command (ON)
+#define CMD_OFF        0x00
+
+// Access to the protected setMode() of the library
+class PacketRadio : public RFM69OOK {
+  public:
+    void rx() { setMode(RF69OOK_MODE_RX); }
+    void standby() { setMode(RF69OOK_MODE_STANDBY); }
+};
+
+PacketRadio radio;
+
+long freqCorr = 0;
+byte ookFix = 6;
+byte debug = 0;
+
+// burst decoder state
+byte level;             // level of the current run
+uint16_t run;           // length of the current run in chips
+byte lastH;             // length of the previous high run (capped at 255)
+bool inFrame;
+byte nbits;
+byte frame[5];
+uint16_t chips;         // chips read in this burst
+int8_t burstRssi;
+
+byte distinct[MAX_DISTINCT][5];
+byte copies[MAX_DISTINCT];
+byte ndistinct;
+
+// counters
+uint32_t nSyncs = 0, nFrames = 0, nBad = 0;
+uint32_t lastBeat = 0;
+
+uint32_t ledStart = 0;
+uint16_t ledMs = 0;
+
+char cmd[16];
+byte cmdLen = 0;
+
+void setup() {
+  Serial.begin(115200);
+  if (LED >= 0) pinMode(LED, OUTPUT);
+  radio.initialize();
+  configure();
+  Serial.print(F("# ThermostatReceiver " VERSION));
+  Serial.println();
+  showSettings();
+  startRx();
+}
+
+void loop() {
+  pollRadio();
+  readCommands();
+  if (ledMs && millis() - ledStart >= ledMs) {
+    digitalWrite(LED, LOW);
+    ledMs = 0;
+  }
+  if (millis() - lastBeat >= HEARTBEAT_MS) {
+    lastBeat += HEARTBEAT_MS;
+    Serial.print(F("H "));
+    Serial.print(millis() / 1000);
+    Serial.print(' ');
+    Serial.print(nSyncs);
+    Serial.print(' ');
+    Serial.print(nFrames);
+    Serial.print(' ');
+    Serial.println(nBad);
+  }
+}
+
+void configure() {
+  radio.standby();
+  radio.writeReg(REG_DATAMODUL, RF_DATAMODUL_DATAMODE_PACKET | RF_DATAMODUL_MODULATIONTYPE_OOK | RF_DATAMODUL_MODULATIONSHAPING_00);
+  radio.setBitrate(BITRATE);
+  radio.writeReg(REG_RXBW, RF_RXBW_DCCFREQ_010 | RF_RXBW_MANT_16 | RF_RXBW_EXP_2); // 62.5 kHz in OOK
+  radio.writeReg(REG_OOKPEAK, RF_OOKPEAK_THRESHTYPE_PEAK | RF_OOKPEAK_PEAKTHRESHSTEP_000 | RF_OOKPEAK_PEAKTHRESHDEC_000);
+  radio.writeReg(REG_OOKFIX, ookFix);
+  radio.writeReg(REG_RSSITHRESH, 220); // -110 dBm, does not gate reception
+  // sync: last 8 of the 10 high chips, 2 high + 6 low chips; one chip error allowed
+  // (a sync word byte must not be 0x00, so it can't be all low chips)
+  radio.writeReg(REG_SYNCCONFIG, RF_SYNC_ON | RF_SYNC_FIFOFILL_AUTO | RF_SYNC_SIZE_2 | RF_SYNC_TOL_1);
+  radio.writeReg(REG_SYNCVALUE1, 0xFF);
+  radio.writeReg(REG_SYNCVALUE2, 0xC0);
+  // fixed format with length 0 = unlimited: the FIFO keeps filling until RX is restarted
+  radio.writeReg(REG_PACKETCONFIG1, RF_PACKET1_FORMAT_FIXED | RF_PACKET1_DCFREE_OFF | RF_PACKET1_CRC_OFF | RF_PACKET1_ADRSFILTERING_OFF);
+  radio.writeReg(REG_PAYLOADLENGTH, 0);
+  radio.writeReg(REG_PACKETCONFIG2, RF_PACKET2_AUTORXRESTART_OFF);
+  radio.setFrequency(FREQ_HZ + freqCorr);
+}
+
+// Clear the FIFO and start looking for the next sync
+void startRx() {
+  // restart first (the FIFO then stops filling until the next sync), then clear the FIFO
+  radio.writeReg(REG_PACKETCONFIG2, radio.readReg(REG_PACKETCONFIG2) | RF_PACKET2_RXRESTART);
+  radio.rx();
+  radio.writeReg(REG_IRQFLAGS2, RF_IRQFLAGS2_FIFOOVERRUN); // clears the FIFO
+  chips = 0;
+  burstRssi = 0;
+  ndistinct = 0;
+}
+
+void pollRadio() {
+  if (chips == 0) {
+    if (!(radio.readReg(REG_IRQFLAGS1) & RF_IRQFLAGS1_SYNCADDRESSMATCH)) return;
+    // sync found: we are 6 chips into the low part of a frame sync
+    burstRssi = radio.readRSSI();
+    nSyncs++;
+    level = 0;
+    run = 6;
+    lastH = 10;
+    inFrame = false;
+    chips = 6;
+    if (debug >= 2) Serial.print(F("R "));
+  }
+  while (radio.readReg(REG_IRQFLAGS2) & RF_IRQFLAGS2_FIFONOTEMPTY) {
+    byte b = radio.readReg(REG_FIFO);
+    if (debug >= 2) {
+      if (b < 0x10) Serial.print('0');
+      Serial.print(b, HEX);
+    }
+    for (byte m = 0x80; m; m >>= 1) {
+      if (chip(b & m ? 1 : 0)) {
+        endBurst();
+        return;
+      }
+    }
+  }
+}
+
+// Feed one chip; returns true when the burst is over
+bool chip(byte c) {
+  chips++;
+  if (c == level) {
+    if (run < 0xFFFF) run++;
+    if (level == 0 && run >= CHIP_IDLE) return true;
+    return chips >= CHIP_MAX;
+  }
+  // a run ended
+  if (level == 1) {
+    highEnded(run);
+  } else {
+    lowEnded(run);
+  }
+  level = c;
+  run = 1;
+  return chips >= CHIP_MAX;
+}
+
+void highEnded(uint16_t h) {
+  lastH = h > 255 ? 255 : h;
+  // the 40th bit is decided from its high part alone: its low part is longer
+  if (inFrame && nbits == 39) {
+    if (h <= 2) addBit(0);
+    else if (h >= 4 && h <= 5) addBit(1);
+    else badFrame(F("last"), h, 0);
+  }
+}
+
+void lowEnded(uint16_t l) {
+  if (lastH >= CHIP_SYNC_H) {
+    if (l >= CHIP_SYNC_L) {
+      if (inFrame) badFrame(F("cut"), lastH, l);
+      inFrame = true;
+      nbits = 0;
+      memset(frame, 0, sizeof(frame));
+    } else if (inFrame) {
+      badFrame(F("sync"), lastH, l);
+    }
+    return;
+  }
+  if (!inFrame) return;
+  byte h = lastH;
+  // a bit is 6 chips: 2 high + 4 low (0) or 4 high + 2 low (1)
+  if (h + l >= 5 && h + l <= 7 && h != l) {
+    addBit(h > l ? 1 : 0);
+  } else {
+    badFrame(F("bit"), h, l);
+  }
+}
+
+void addBit(byte v) {
+  if (v) frame[nbits >> 3] |= 0x80 >> (nbits & 7);
+  if (++nbits < 40) return;
+  inFrame = false;
+  byte x = frame[0] ^ frame[1] ^ frame[2] ^ frame[3];
+  if (x != frame[4]) {
+    badFrame(F("check"), x, frame[4]);
+    return;
+  }
+  nFrames++;
+  for (byte i = 0; i < ndistinct; i++) {
+    if (memcmp(distinct[i], frame, 5) == 0) {
+      copies[i]++;
+      return;
+    }
+  }
+  if (ndistinct < MAX_DISTINCT) {
+    memcpy(distinct[ndistinct], frame, 5);
+    copies[ndistinct++] = 1;
+  }
+}
+
+void badFrame(const __FlashStringHelper *why, uint16_t a, uint16_t b) {
+  inFrame = false;
+  nBad++;
+  if (debug < 1) return;
+  if (debug >= 2) Serial.println();
+  Serial.print(F("E "));
+  Serial.print(why);
+  Serial.print(F(" bit "));
+  Serial.print(nbits);
+  Serial.print(' ');
+  Serial.print(a);
+  Serial.print(' ');
+  Serial.println(b);
+}
+
+void endBurst() {
+  if (debug >= 2) Serial.println();
+  if (inFrame) badFrame(F("end"), nbits, 0);
+  for (byte i = 0; i < ndistinct; i++) {
+    Serial.print(F("F "));
+    for (byte k = 0; k < 5; k++) {
+      if (distinct[i][k] < 0x10) Serial.print('0');
+      Serial.print(distinct[i][k], HEX);
+    }
+    Serial.print(' ');
+    Serial.print(copies[i]);
+    Serial.print(' ');
+    Serial.println(burstRssi);
+    uint16_t id = (uint16_t)distinct[i][0] << 8 | distinct[i][1];
+    if (LED >= 0 && (LED_ID == 0 || id == LED_ID)) {
+      digitalWrite(LED, HIGH);
+      ledStart = millis();
+      ledMs = distinct[i][3] == CMD_OFF ? LED_OFF_MS : LED_ON_MS;
+    }
+  }
+  if (ndistinct == 0 && debug >= 1) {
+    Serial.print(F("E nothing "));
+    Serial.print(chips);
+    Serial.print(' ');
+    Serial.println(burstRssi);
+  }
+  startRx();
+}
+
+void readCommands() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r' || c == '\n') {
+      cmd[cmdLen] = 0;
+      if (cmdLen) runCommand();
+      cmdLen = 0;
+    } else if (cmdLen < sizeof(cmd) - 1) {
+      cmd[cmdLen++] = c;
+    }
+  }
+}
+
+void runCommand() {
+  switch (cmd[0]) {
+    case 'f':
+      freqCorr = atol(cmd + 1);
+      break;
+    case 'o':
+      ookFix = atoi(cmd + 1);
+      break;
+    case 'd':
+      debug = atoi(cmd + 1);
+      break;
+    case '?':
+      break;
+    default:
+      Serial.println(F("# ERR bad command"));
+      return;
+  }
+  if (cmd[0] == 'f' || cmd[0] == 'o') {
+    configure();
+    startRx();
+  }
+  showSettings();
+}
+
+void showSettings() {
+  Serial.print(F("# freq "));
+  Serial.print(FREQ_HZ + freqCorr);
+  Serial.print(F(" corr "));
+  Serial.print(freqCorr);
+  Serial.print(F(" ookfix "));
+  Serial.print(ookFix);
+  Serial.print(F(" debug "));
+  Serial.println(debug);
+}
