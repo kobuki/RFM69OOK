@@ -1,6 +1,6 @@
 /*
 Receiver for 868 MHz OOK room thermostats sending 40-bit pulse-width frames
-(seen from Computherm thermostats), using the RFM69 in packet mode.
+(seen from Computherm Q7RF thermostats), using the RFM69 in packet mode.
 
 Signal (one burst, about 390 ms, sent on every state change and repeated every 8 minutes):
   preamble  about 44 pulses of 220 us high / 220 us low

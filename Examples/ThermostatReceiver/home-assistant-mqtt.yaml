@@ -1,0 +1,25 @@
+# Home Assistant MQTT entities for one thermostat, fed by node-red-flow.json.
+# Replace 1234 with your thermostat's ID (the first 4 hex digits of its F lines).
+# Put this under the mqtt: key of configuration.yaml (or the file it includes).
+
+sensor:
+  - name: 'Room thermostat RSSI'
+    state_topic: 'thermostat/1234/message'
+    unit_of_measurement: 'dBm'
+    value_template: '{{ value_json.rssi }}'
+    unique_id: mqtt_sensor_thermostat_1234_rssi
+    device_class: signal_strength
+    state_class: measurement
+    entity_category: diagnostic
+    force_update: true
+
+binary_sensor:
+  - name: 'Room thermostat heating'
+    state_topic: 'thermostat/1234/state'
+    payload_on: 'ON'
+    payload_off: 'OFF'
+    unique_id: mqtt_binary_sensor_thermostat_1234_state
+    device_class: running
+    icon: mdi:radiator
+    # the thermostat repeats its state every 8 minutes; go unavailable after 3 missed bursts
+    expire_after: 1500
