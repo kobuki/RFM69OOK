@@ -127,6 +127,8 @@ layout:
     title:
       text: °C
     visible: true
+    tickformat: '.1f'
+    hoverformat: '.2f'
 ```
 
 The band is on the hidden first axis so it is drawn behind the line. Set both axes explicitly: without them the card assigns axes by unit and may put the temperature on the hidden one.
